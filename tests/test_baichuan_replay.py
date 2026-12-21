@@ -94,6 +94,22 @@ class TestReplayFrames(unittest.IsolatedAsyncioTestCase):
         push.assert_not_called()
         self.assertIsInstance(future.exception(), InvalidContentTypeError)
 
+    async def test_stamped_frame_of_a_stopped_replay_leaves_the_next_replay_request(self) -> None:
+        protocol, push = self.protocol(set())
+        future = asyncio.get_running_loop().create_future()
+        protocol.receive_futures[(5, MESS_ID + 256)] = future  # the next replay, waiting for its response
+        protocol.bc_data_received(frame(5, MEDIA, STAMP))  # late frame of the stopped replay
+        push.assert_not_called()
+        self.assertFalse(future.done())
+
+    async def test_stamped_frame_before_the_response_of_its_replay_is_dropped(self) -> None:
+        protocol, push = self.protocol({(5, MESS_ID)})
+        future = asyncio.get_running_loop().create_future()
+        protocol.receive_futures[(5, MESS_ID)] = future
+        protocol.bc_data_received(frame(5, MEDIA, STAMP))
+        push.assert_not_called()
+        self.assertFalse(future.done())
+
     async def test_frames_of_an_other_payload_stream_are_dropped(self) -> None:
         protocol, push = self.protocol({(5, MESS_ID + 256)})
         protocol.bc_data_received(frame(5, MEDIA, STATUS_0))

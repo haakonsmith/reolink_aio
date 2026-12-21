@@ -430,8 +430,12 @@ class BaichuanBaseClientProtocol(asyncio.BaseProtocol):
 
         try:
             if unknown_class and not payload_frame:
-                # drop only this message: replay frames keep arriving for a moment after their stop is answered, the next messages still need to be parsed
-                self._set_error(f"with unknown message class '{mess_class}'", InvalidContentTypeError, rec_cmd_id, rec_mess_id, clear_data=False)
+                # Drop only this message, the next messages still need to be parsed. Replay frames keep arriving for a moment after their stop is answered:
+                # fail a request only with its own message, not the other requests of the cmd_id (such as the next replay).
+                if receive_future is not None and not receive_future.done() and (self._payload_streams is None or (rec_cmd_id, rec_mess_id) not in self._payload_streams):
+                    receive_future.set_exception(InvalidContentTypeError(f"Baichuan host {self._host}: received a message with unknown message class '{mess_class}'"))
+                else:
+                    _LOGGER.debug("Baichuan host %s: received message with cmd_id %s and unknown message class %s, dropping", self._host, rec_cmd_id, mess_class)
                 return
 
             # check status code
