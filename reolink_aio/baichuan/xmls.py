@@ -317,6 +317,49 @@ FileInfoList = """
 </FileInfoList>
 </body>"""
 
+FileInfoListReplay = """
+<?xml version="1.0" encoding="UTF-8" ?>
+<body>
+<FileInfoList version="1.1">
+<FileInfo>
+<channelId>{channel}</channelId>
+<Id>{file_name}</Id>{uid}
+<supportSub>{support_sub}</supportSub>
+<playSpeed>{speed}</playSpeed>
+<streamType>{stream_type}</streamType>
+</FileInfo>
+</FileInfoList>
+</body>"""
+
+FileInfoListReplayStop = """
+<?xml version="1.0" encoding="UTF-8" ?>
+<body>
+<FileInfoList version="1.1">
+<FileInfo>
+<channelId>{channel}</channelId>
+<name>{name}</name>
+<streamType>{stream_type}</streamType>
+</FileInfo>
+</FileInfoList>
+</body>"""
+
+ReplaySeek = """
+<?xml version="1.0" encoding="UTF-8" ?>
+<body>
+<ReplaySeek version="1.1">
+<channelId>{channel}</channelId>
+<seq>{seq}</seq>
+<seekTime>
+<year>{year}</year>
+<month>{month}</month>
+<day>{day}</day>
+<hour>{hour}</hour>
+<minute>{minute}</minute>
+<second>{second}</second>
+</seekTime>
+</ReplaySeek>
+</body>"""
+
 FindRecVideoOpen = """
 <?xml version="1.0" encoding="UTF-8" ?>
 <body>

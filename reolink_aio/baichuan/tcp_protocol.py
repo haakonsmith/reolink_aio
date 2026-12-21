@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Container
 
 from ..enums import ConnectionEnum
 from ..exceptions import ReolinkConnectionError
@@ -22,13 +22,16 @@ class BaichuanTcpConnection(BaichuanBaseConnection):
         port: int,
         push_callback: Callable[[int, bytes, int, bytes], None] | None = None,
         close_callback: Callable[[ConnectionEnum], None] | None = None,
+        payload_streams: Container[tuple[int, int]] | None = None,
     ) -> None:
-        super().__init__(host, port, push_callback, close_callback)
+        super().__init__(host, port, push_callback, close_callback, payload_streams)
         self.con_type = ConnectionEnum.tcp
 
     async def _create_connection(self) -> tuple[asyncio.Transport, BaichuanTcpClientProtocol]:
         """create the connection"""
-        return await self._loop.create_connection(lambda: BaichuanTcpClientProtocol(self._loop, self._host, self._push_callback, self._close_callback), self._host, self._port)
+        return await self._loop.create_connection(
+            lambda: BaichuanTcpClientProtocol(self._loop, self._host, self._push_callback, self._close_callback, self._payload_streams), self._host, self._port
+        )
 
     def _write(self, data: bytes, cmd_id: int | None = None, full_mess_id: int | None = None) -> None:
         """Write data over the transport"""
@@ -46,8 +49,9 @@ class BaichuanTcpClientProtocol(BaichuanBaseClientProtocol, asyncio.Protocol):
         host: str,
         push_callback: Callable[[int, bytes, int, bytes], None] | None = None,
         close_callback: Callable[[ConnectionEnum], None] | None = None,
+        payload_streams: Container[tuple[int, int]] | None = None,
     ) -> None:
-        super().__init__(loop, host, push_callback, close_callback)
+        super().__init__(loop, host, push_callback, close_callback, payload_streams)
         self.con_type = ConnectionEnum.tcp
 
     def data_received(self, data: bytes) -> None:

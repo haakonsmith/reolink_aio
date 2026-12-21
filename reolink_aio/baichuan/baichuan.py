@@ -248,9 +248,9 @@ class Baichuan:
         """Initialize the protocol and make the connection if needed."""
         if self._connection is None or self.connection_type == ConnectionEnum.unknown:
             if self.connection_type in {ConnectionEnum.udp, ConnectionEnum.udp_tcp}:
-                self._connection = BaichuanUdpConnection(self._host, 0, self._push_callback, self._close_callback, uid=self.http_api.uid)
+                self._connection = BaichuanUdpConnection(self._host, 0, self._push_callback, self._close_callback, uid=self.http_api.uid, payload_streams=self._payload_queue)
             elif self.connection_type == ConnectionEnum.tcp:
-                self._connection = BaichuanTcpConnection(self._host, self.port, self._push_callback, self._close_callback)
+                self._connection = BaichuanTcpConnection(self._host, self.port, self._push_callback, self._close_callback, payload_streams=self._payload_queue)
             elif self.connection_type == ConnectionEnum.unknown:
                 await self._connect_find_type()
             else:
@@ -262,8 +262,8 @@ class Baichuan:
         if self.connection_type != ConnectionEnum.unknown:
             raise ReolinkConnectionError(f"Baichuan host {self._host}: _connect_find_type should only be used with {ConnectionEnum.unknown}")
 
-        tcp_con = BaichuanTcpConnection(self._host, self.port, self._push_callback, self._close_callback)
-        udp_con = BaichuanUdpConnection(self._host, 0, self._push_callback, self._close_callback, uid=self.http_api.uid)
+        tcp_con = BaichuanTcpConnection(self._host, self.port, self._push_callback, self._close_callback, payload_streams=self._payload_queue)
+        udp_con = BaichuanUdpConnection(self._host, 0, self._push_callback, self._close_callback, uid=self.http_api.uid, payload_streams=self._payload_queue)
         tasks: dict[asyncio.Task, BaichuanTcpConnection | BaichuanUdpConnection] = {
             self._loop.create_task(tcp_con.connect()): tcp_con,
             self._loop.create_task(udp_con.connect()): udp_con,
@@ -464,10 +464,11 @@ class Baichuan:
         on_response: Callable[[str], None] | None = None,
         stop_cmd_id: int | None = None,
         lock_per_device: bool = False,
+        stop_body: str = "",
     ) -> AsyncGenerator[bytes, None]:
         """
         Generic send method which yields the binary payload in chunks while it is being received.
-        stop_cmd_id is send to the camera to abort the payload if the consumer stops before the end of the payload.
+        stop_cmd_id is send to the camera to abort the payload if the consumer stops before the end of the payload, with stop_body as body.
         on_response is called with the body of the response to the command, before the payload is received.
         lock_per_device allows only one payload of this cmd_id at a time for the whole device instead of per channel.
         """
@@ -525,14 +526,14 @@ class Baichuan:
             self._payload_queue.pop((cmd_id, full_mess_id), None)  # drop remaining chunks of this payload
             if not finished and stop_cmd_id is not None:
                 # do not await in the finally, that would delay cancellation
-                self._loop.create_task(self._stop_payload_stream(stop_cmd_id, channel, lock))
+                self._loop.create_task(self._stop_payload_stream(stop_cmd_id, channel, lock, stop_body))
             else:
                 lock.release()  # allow the next payload request of this cmd_id on this channel
 
-    async def _stop_payload_stream(self, stop_cmd_id: int, channel: int | None, lock: asyncio.Lock) -> None:
+    async def _stop_payload_stream(self, stop_cmd_id: int, channel: int | None, lock: asyncio.Lock, body: str = "") -> None:
         """Abort a streamed payload and release the lock for the next payload request afterwards"""
         try:
-            await self.send(cmd_id=stop_cmd_id, channel=channel)
+            await self.send(cmd_id=stop_cmd_id, channel=channel, body=body)
         except ReolinkError as err:
             _LOGGER.debug("Baichuan host %s: failed to abort payload with cmd_id %s channel %s: %s", self._host, stop_cmd_id, channel, err)
         finally:
@@ -4896,6 +4897,36 @@ class Baichuan:
         async for part in self.stream_mp4(channel, start, end, stream, ffmpeg):
             mp4_parts.append(part)
         return b"".join(mp4_parts)
+
+    async def replay_seek(self, channel: int, time: datetime) -> None:
+        """
+        Seek the replay of a channel to a time of the camera clock.
+        Moves the open replay (stream_replay) of the channel, or positions the next one, it also paces the replay at its playback speed.
+        """
+        xml = xmls.ReplaySeek.format(
+            channel=channel, seq=int(time_now()), year=time.year, month=time.month, day=time.day, hour=time.hour, minute=time.minute, second=time.second
+        )
+        await self.send(cmd_id=123, channel=channel, body=xml)
+
+    async def stream_replay(self, channel: int, vod_file: VOD_file, stream: str = "sub", start: datetime | None = None, speed: int = 1) -> AsyncGenerator[bytes, None]:
+        """
+        Replay a recording file of a channel at its playback speed from start (default: the start of the file),
+        yields the Baichuan media stream in chunks while it is being received.
+        The camera paces the replay, replays of several channels at the same time stay in step, use replay_seek to move an open replay.
+        """
+        if stream not in {"main", "sub"}:
+            raise InvalidParameterError(f"Baichuan host {self._host}: replay of channel {channel} not supported for stream '{stream}'")
+        stream_type = "mainStream" if stream == "main" else "subStream"
+        # a seek stays active for the next replays on this connection, always position the replay
+        await self.replay_seek(channel, vod_file.start_time if start is None else start)
+        xml = xmls.FileInfoListReplay.format(
+            channel=channel, uid=self._uid_xml(channel, "replay"), file_name=vod_file.file_name, support_sub=int(stream == "sub"), speed=speed, stream_type=stream_type
+        )
+        stop_xml = xmls.FileInfoListReplayStop.format(channel=channel, name=f"{channel + 1:02d}{vod_file.start_time_id}", stream_type=stream_type)
+        replay = self.send_payload_stream(cmd_id=5, channel=channel, body=xml, stop_cmd_id=7, stop_body=stop_xml)
+        async with aclosing(replay):
+            async for chunk in replay:
+                yield chunk
 
     @property
     def events_active(self) -> bool:

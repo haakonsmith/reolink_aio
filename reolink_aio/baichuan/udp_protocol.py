@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Container
 from dataclasses import dataclass
 from inspect import CORO_CREATED, getcoroutinestate
 from math import ceil
@@ -79,8 +79,9 @@ class BaichuanUdpConnection(BaichuanBaseConnection):
         push_callback: Callable[[int, bytes, int, bytes], None] | None = None,
         close_callback: Callable[[ConnectionEnum], None] | None = None,
         uid: str = UNKNOWN,
+        payload_streams: Container[tuple[int, int]] | None = None,
     ) -> None:
-        super().__init__(host, UDP_CONNECT_PORT, push_callback, close_callback)
+        super().__init__(host, UDP_CONNECT_PORT, push_callback, close_callback, payload_streams)
         self.con_type = ConnectionEnum.udp
         self._local_port: int = port
         self._random_local_port: bool = port == 0
@@ -95,7 +96,9 @@ class BaichuanUdpConnection(BaichuanBaseConnection):
             self._local_port = 0
 
         transport, protocol = await self._loop.create_datagram_endpoint(
-            lambda: BaichuanUdpClientProtocol(self._loop, self._host, self.drop_connection(), self.received_ack, self._push_callback, self._close_callback),
+            lambda: BaichuanUdpClientProtocol(
+                self._loop, self._host, self.drop_connection(), self.received_ack, self._push_callback, self._close_callback, self._payload_streams
+            ),
             local_addr=("0.0.0.0", self._local_port),
             reuse_port=False,
             family=AF_INET,
@@ -351,8 +354,9 @@ class BaichuanUdpClientProtocol(BaichuanBaseClientProtocol, asyncio.DatagramProt
         received_ack: Callable[[int, bytes], None],
         push_callback: Callable[[int, bytes, int, bytes], None] | None = None,
         close_callback: Callable[[ConnectionEnum], None] | None = None,
+        payload_streams: Container[tuple[int, int]] | None = None,
     ) -> None:
-        super().__init__(loop, host, push_callback, close_callback)
+        super().__init__(loop, host, push_callback, close_callback, payload_streams)
         self.drop_coroutine = drop_coroutine
         self.received_ack = received_ack
         self._loop = loop

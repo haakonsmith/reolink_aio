@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from abc import abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Container
 from time import time as time_now
 
 from ..const import TIMEOUT
@@ -37,6 +37,7 @@ class BaichuanBaseConnection:
         port: int,
         push_callback: Callable[[int, bytes, int, bytes], None] | None = None,
         close_callback: Callable[[ConnectionEnum], None] | None = None,
+        payload_streams: Container[tuple[int, int]] | None = None,
     ) -> None:
         self.con_type = ConnectionEnum.unknown
         self._loop = asyncio.get_event_loop()
@@ -44,6 +45,7 @@ class BaichuanBaseConnection:
         self._port = port
         self._push_callback = push_callback
         self._close_callback = close_callback
+        self._payload_streams = payload_streams
 
         # Connection
         self._mutex = asyncio.Lock()
@@ -240,6 +242,7 @@ class BaichuanBaseClientProtocol(asyncio.BaseProtocol):
         host: str,
         push_callback: Callable[[int, bytes, int, bytes], None] | None = None,
         close_callback: Callable[[ConnectionEnum], None] | None = None,
+        payload_streams: Container[tuple[int, int]] | None = None,
     ) -> None:
         self._host: str = host
         self.con_type: ConnectionEnum = ConnectionEnum.unknown
@@ -252,6 +255,7 @@ class BaichuanBaseClientProtocol(asyncio.BaseProtocol):
         self.close_future: asyncio.Future = loop.create_future()
         self._close_callback = close_callback
         self._push_callback = push_callback
+        self._payload_streams = payload_streams  # (cmd_id, full_mess_id) of the payload streams being received
         self.time_recv: float = 0
         self.time_connect: float = 0
 
@@ -283,9 +287,10 @@ class BaichuanBaseClientProtocol(asyncio.BaseProtocol):
         if not self.close_future.done():
             self.close_future.set_result(True)
 
-    def _set_error(self, err_mess: str, exc_class: type[Exception] = ReolinkError, cmd_id: int | None = None, mess_id: int | None = None) -> None:
-        """Set a error message to the future or log the error"""
-        self._data = b""
+    def _set_error(self, err_mess: str, exc_class: type[Exception] = ReolinkError, cmd_id: int | None = None, mess_id: int | None = None, clear_data: bool = True) -> None:
+        """Set a error message to the future or log the error, clear_data drops the received data that is not parsed yet"""
+        if clear_data:
+            self._data = b""
         cmd_futures = [future for (rec_cmd_id, _), future in self.receive_futures.items() if cmd_id is None or rec_cmd_id == cmd_id]
         if cmd_futures:
             exc = exc_class(f"Baichuan host {self._host}: received a message {err_mess}")
@@ -345,6 +350,13 @@ class BaichuanBaseClientProtocol(asyncio.BaseProtocol):
                 _LOGGER.exception("Baichuan host %s: error during parsing of received data, cmd_id %s, header %s: %s", self._host, cmd_id, header, str(exc))
             self._data = b""
 
+    def _is_payload_frame(self, cmd_id: int, mess_id: int) -> bool:
+        """Check if the message is part of a payload stream that is being received, after the response to its request"""
+        if self._payload_streams is None or (cmd_id, mess_id) not in self._payload_streams:
+            return False
+        receive_future = self.receive_futures.get((cmd_id, mess_id))
+        return receive_future is None or receive_future.done()
+
     def parse_bc_data(self) -> None:
         """Parse received data"""
         data_len = len(self._data)
@@ -359,6 +371,8 @@ class BaichuanBaseClientProtocol(asyncio.BaseProtocol):
         rec_mess_id = int.from_bytes(self._data[12:16], byteorder="little")  # ch_id: 0/251 = push, 250 = host, 1-100 = channel
 
         mess_class = self._data[18:20].hex()
+        payload_frame = self._is_payload_frame(rec_cmd_id, rec_mess_id)
+        unknown_class = False
 
         # check message class
         if mess_class == "1466":  # modern 20 byte header
@@ -375,8 +389,19 @@ class BaichuanBaseClientProtocol(asyncio.BaseProtocol):
             self._set_error("with legacy message class, parsing not implemented", InvalidContentTypeError, rec_cmd_id, rec_mess_id)
             return
         else:
-            self._set_error(f"with unknown message class '{mess_class}'", InvalidContentTypeError, rec_cmd_id, rec_mess_id)
-            return
+            # Unknown message class: after a ReplaySeek (cmd_id 123) the replay frames (cmd_id 5) hold a wall clock second in the status code and message class fields.
+            # Use a 24 byte header when bytes 20-24 can be the payload offset of this body, else a 20 byte header.
+            if data_len < 24:
+                # do not clear self._data, wait for the rest of the data
+                _LOGGER.debug("Baichuan host %s: received start of header with unknown message class %s but less then 24 bytes, waiting for the rest", self._host, mess_class)
+                return
+            unknown_class = True
+            payload_offset = int.from_bytes(self._data[20:24], byteorder="little")
+            if 20 <= payload_offset <= rec_len_body:
+                len_header = 24
+                rec_payload_offset = payload_offset
+            else:
+                len_header = 20
 
         # check message length
         len_body = data_len - len_header
@@ -404,10 +429,16 @@ class BaichuanBaseClientProtocol(asyncio.BaseProtocol):
         receive_future = self.receive_futures.get((rec_cmd_id, rec_mess_id))
 
         try:
+            if unknown_class and not payload_frame:
+                # drop only this message: replay frames keep arriving for a moment after their stop is answered, the next messages still need to be parsed
+                self._set_error(f"with unknown message class '{mess_class}'", InvalidContentTypeError, rec_cmd_id, rec_mess_id, clear_data=False)
+                return
+
             # check status code
             if len_header == 24:
                 rec_status_code = int.from_bytes(self._data_chunk[16:18], byteorder="little")
-                if rec_status_code not in [200, 201, 300]:
+                # replay frames (cmd_id 5) carry status code 0, or a wall clock in the status code and message class fields
+                if rec_status_code not in [200, 201, 300] and not (payload_frame and (rec_status_code == 0 or unknown_class)):
                     if receive_future is not None and not receive_future.done():
                         if rec_status_code == 401:
                             exc = ApiError(f"Baichuan host {self._host}: received 401 unauthorized login from cmd_id {rec_cmd_id}", rspCode=rec_status_code)
